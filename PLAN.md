@@ -36,12 +36,14 @@ breaches YouTube's ToS and risks strikes/claims on monetized channels.
 | yt-dlp | Missing | Install with `pip3 install --user yt-dlp` |
 | faster-whisper | Missing | Install with `pip3 install --user faster-whisper` |
 | librosa (beat/energy detection) | Missing | Install with `pip3 install --user librosa soundfile` |
+| OpenCV (face/person detection, reframing) | Missing | Install with `pip3 install --user opencv-python` |
+| Detection models | To download | Lightweight ONNX face (YuNet) + person (YOLO) models, a few MB, stored in `models/` |
 | Node.js | Missing | Not needed |
 
 Setup command (once):
 
 ```bash
-pip3 install --user yt-dlp faster-whisper librosa soundfile
+pip3 install --user yt-dlp faster-whisper librosa soundfile opencv-python
 ```
 
 ---
@@ -54,6 +56,7 @@ phonk-clipper/
 ├── pipeline.py          # single CLI entrypoint (to be built)
 ├── input/               # source videos (user drops files here)
 ├── music/               # phonk tracks (user supplies or royalty-free)
+├── models/              # ONNX face/person detection models (downloaded once)
 ├── work/                # temp: audio, transcript, frames, ASS files
 └── output/              # final clips + SRT + metadata
 ```
@@ -89,7 +92,8 @@ one command or scheduled (cron) later.
    *Human approval step:* you pick/adjust clips from the proposed list.
 5. **Cut & reframe**
    - Jump-cut dead air, tighten pacing.
-   - Vertical 9:16: center/face crop (OpenCV face detect) or blurred pillarbox.
+   - Vertical 9:16 smart reframe (face/person tracking, smoothed crop path,
+     blurred-background fallback) — see section 4.1.
    - Optional punch-in zooms on beats.
 6. **Subtitles** — generate `.ass` with word-by-word highlight (`\k` tags),
    bold uppercase, outline + shadow; burn via ffmpeg `ass=` filter.
@@ -101,6 +105,70 @@ one command or scheduled (cron) later.
    SRT, and `metadata.txt` (titles, hashtags, source timestamps).
 9. **Review loop** — render one sample first; you give notes; adjust style
    presets; batch render the rest.
+
+---
+
+## 4.1 Smart Reframe — How the Subject Stays Centered
+
+The goal: crop 16:9 (or other) footage to 9:16 without chopping off the
+speaker's head or jumping randomly between people. The agent does not "watch"
+the video; the script tracks the subject with computer-vision detection on
+sampled frames and converts that into a smooth, keyframed crop path.
+
+### Step 1 — Sample frames (cheap)
+- Grab a frame every ~0.25–0.5 s (2–4 fps) per clip, plus extra frames around
+  detected scene cuts. ~100–180 frames for a 45 s clip — seconds on CPU.
+
+### Step 2 — Detect the subject (priority order)
+1. **Face detection** — OpenCV YuNet (ONNX) for face boxes + landmarks.
+   Lightweight, CPU-friendly, no PyTorch needed.
+2. **Person detection** — small YOLO ONNX model, `person` class, when no clear
+   face is visible (back turned, wide shot).
+3. **Fallback when neither is found:**
+   - **Blurred background**: full video centered in 9:16 with blurred
+     pillarbox, so nothing important is cut off (default for wide shots,
+     gameplay, screen recordings, group scenes).
+   - Or plain center crop.
+   - Or manual focus point from the user: `--focus x,y`.
+
+### Step 3 — Choose which person (group scenes)
+Score candidates each frame:
+- **Size** — biggest face/person (closest to camera) normally wins.
+- **Continuity** — closer to the previous frame's target; avoids jumping
+  between people.
+- **Active speaker** — mouth-openness from face landmarks combined with audio
+  speech segments; the person whose mouth moves while someone is talking is
+  selected.
+- **Scene-change reset** — on a cut, tracking resets so the new shot picks its
+  own subject.
+
+### Step 4 — Build a smooth crop path
+- Convert face center → desired crop `x` offset. Example: 1920×1080 source →
+  vertical crop window is 607×1080, then scaled to 1080×1920.
+- Clamp offset so the crop never leaves the frame.
+- **Smooth** detections: median filter + moving average / Kalman so the camera
+  glides instead of jerking.
+- **Deadzone**: ignore small head movements; pan only when the subject drifts
+  past a margin.
+- **Headroom**: place the face near the upper third rather than dead-center.
+- Apply via keyframed ffmpeg `sendcmd` crop expressions (fast) or per-frame
+  Python processing.
+
+### Step 5 — Safety checks & review
+- Low confidence / tiny or occluded face → widen crop or switch to
+  blurred-background mode for that section.
+- Before a full render, generate a **contact sheet**: sampled frames with the
+  computed crop rectangle drawn on them, so both the user and agent can verify
+  framing (agent views the images).
+- Per-clip overrides: `--focus`, manual timestamps, or `--track face|person|center|blur`.
+
+### Honest limits
+- Front-facing talking heads: works very well.
+- Multiple people talking over each other, fast cuts, animation, gameplay,
+  tiny faces: less reliable → automatic fallback + user review of the first
+  sample clip.
+- Runtime dependencies: `opencv-python` + small ONNX face/person models (free,
+  CPU-friendly, no GPU required).
 
 ---
 
